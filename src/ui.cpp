@@ -3209,6 +3209,24 @@ static bool anyMenuKeyHeld() {
         if (s.down) return true;
     return false;
 }
+// A key or button of the menu's is down or was just pressed: its buttons, its other keys (Search All, Favorites) and
+// the key or pad combo of Add / Remove Favorite, Search All and Favorites, wherever those were put (each can close it). g_menuPressAt: when one last was, or a text box or a hotkey being set had
+// the keys (pads::menuActionsOff follows it).
+static double g_menuPressAt = -1e9;
+static bool menuPressNow() {
+    if (anyMenuKeyHeld()) return true;
+    for (const BtnState& s : g_btn)
+        if (s.pressed) return true;
+    uint8_t keys[32] = {};
+    pads::menuKeys(keys);
+    for (int vk = 1; vk < 256; ++vk)
+        if ((keys[vk >> 3] >> (vk & 7) & 1) && !g_keyStale[vk] && (g_down[vk] || g_pressedNow[vk])) return true;  // not one the menu leaves alone
+    for (Hotkey h : {Hotkey::FavoriteRow, Hotkey::Search, Hotkey::Favorites}) {
+        const int vk = hotkey(h);  // held too, on the keyboard and the pad
+        if (hotkeyPressed(h) || padComboHeld(padCombo(h)) || (vk > 0 && vk < 256 && g_down[vk] && !g_keyStale[vk])) return true;
+    }
+    return false;
+}
 
 // ---------------------------------------------------------------------------------------------
 //  Text entry
@@ -3605,9 +3623,24 @@ LRESULT CALLBACK guardProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     switch (m) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
-        if (m == WM_SYSKEYDOWN && wp == VK_F4) break;  // Alt+F4 still closes the game
+        if (m == WM_SYSKEYDOWN && wp == VK_F4) {  // Alt+F4 still closes the game
+            if (mode == 0) g_guardAte[VK_F4] = false;  // and the window has the press now: its release too
+            break;
+        }
         if (mode == 1) { g_guardAte[vk] = true; return 0; }
         if (mode == 2 && g_guardAte[vk].load()) return 0;  // a kept key's auto-repeat
+        // A native build shows the game every press its window heard of: the press of a key of the open menu is kept
+        // from the window too, with its repeats (also once the key is no longer asked for) and its release. The mode
+        // stays as it is: no character is kept for it. With Alt held too (the layer hears those presses as well), but
+        // for Alt+Enter, the window's own, and Alt itself.
+        // A new press of a key still marked as kept: its release never came (the window had lost the focus), so the
+        // mark is the old press's. A key held across a focus loss keeps its mark: it only repeats.
+        if (!(lp & (1 << 30))) g_guardAte[vk] = false;
+        else if (g_guardAte[vk].load()) return 0;
+        if ((m == WM_KEYDOWN || (vk != VK_RETURN && vk != VK_MENU)) && pads::keyMessageKept(vk)) {
+            if (!(lp & (1 << 30))) g_guardAte[vk] = true;  // a repeat of a press the window got: its release is the window's
+            return 0;
+        }
         break;
     case WM_KEYUP: case WM_SYSKEYUP:
         if (g_guardAte[vk].exchange(false)) return 0;
@@ -3714,8 +3747,8 @@ void typingGuard(bool typing) {
     // 0.14.2 (#335): on the game's window from the start (not only once a text box was used), so its key messages give
     // the menu the taps ViceHook's once-a-frame read missed; once a second while the game is in front.
     static DWORD s_attachAt = 0;
-    // 0.15.0 (#385): not with tap_rescue=0, which is as before 0.14.2.
-    if (!typing && tapRescueOn() && GetTickCount() - s_attachAt >= 1000) {
+    // 0.15.0 (#385): not with tap_rescue=0, which is as before 0.14.2, but where the menu's press messages are kept.
+    if (!typing && (tapRescueOn() || pads::keyMessagesWanted()) && GetTickCount() - s_attachAt >= 1000) {
         s_attachAt = GetTickCount();
         guardAttach(keyWindow());
     }
@@ -3724,9 +3757,15 @@ void typingGuard(bool typing) {
         g_guardMode = 1;
         return;
     }
-    if (g_guardMode.load() == 0) return;
-    for (int k = 0; k < 256; ++k)  // a key let go whose release message never came (the game lost the focus)
-        if (!g_down[k] && (g_guardAte[k].load() || g_guardAteRaw[k].load())) g_guardAte[k] = false, g_guardAteRaw[k] = false;
+    // With the mode off too where the menu's press messages are kept (pads::keyMessageKept): those don't change the mode.
+    const bool modeOff = g_guardMode.load() == 0;
+    if (modeOff && !pads::keyMessagesWanted()) return;
+    // A key let go whose release message never came (the game lost the focus). Not a key still asked for: its press
+    // may be newer than this frame's reading of the keyboard, and its release is still to come.
+    for (int k = 0; k < 256; ++k)
+        if (!g_down[k] && (g_guardAte[k].load() || g_guardAteRaw[k].load()) && !pads::keyMessageKept(k))
+            g_guardAte[k] = false, g_guardAteRaw[k] = false;
+    if (modeOff) return;
     bool any = false;
     for (int k = 0; k < 256 && !any; ++k) any = g_guardAte[k].load() || g_guardAteRaw[k].load();
     g_guardMode = any ? 2 : 0;
@@ -6842,6 +6881,11 @@ void tick(double now, float dt) {
     shadderInsertTick();
     displayCaptureTick(now);
     updateInput(now);
+    // Before this frame's press closes the menu or the text box, or picks the hotkey being set. The presses that open
+    // it too: its own, Search All's and Favorites'.
+    if (g_text.active || g_capturing || ((g_open || g_blockLinger || g_btn[B_TOGGLE].pressed) && menuPressNow()) ||
+        hotkeyPressed(Hotkey::Search) || hotkeyPressed(Hotkey::Favorites))
+        g_menuPressAt = now;
     captureTick(now);
 
     if (g_text.active && g_text.live && (!g_open || g_nav.empty() || !get(g_nav.back().menu).search))
@@ -6887,10 +6931,15 @@ void tick(double now, float dt) {
             // Only the menu's own keys (WASD still walks and drives), every key while a hotkey is being set; the pad's
             // d-pad, A and B whichever way the layer reads the pad (pads.cpp).
             pads::block((keepAll ? VH_BLOCK_KEYBOARD : pads::kBlockMenuKeys) | VH_BLOCK_PAD_NAV);
-        } else {
+        } else if (!menuPressNow()) {  // not while the shortcut that closed it is still held (the actions' tail follows it)
             g_blockLinger = false;
         }
+        if (keepAll) g_menuPressAt = now;
     }
+    // The game's actions too, in a layer that shows it the press anyway (pads.cpp): only around a press of the menu's
+    // (the one that opened or closed it too), so the rest of the keyboard and pad still plays with the menu open; all
+    // the time while typing or setting a hotkey.
+    if (now - g_menuPressAt < pads::kMenuActionsTail) pads::menuActionsOff();
     typingGuard(g_text.active);
 
     // Animation
